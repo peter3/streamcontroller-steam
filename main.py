@@ -64,7 +64,7 @@ class SteamPlugin(PluginBase):
         self.register(
             plugin_name = "Steam",
             github_repo = "https://github.com/miguelangellv/streamcontroller-steam",
-            plugin_version = "1.0.0",
-            app_version = "1.1.1-alpha"
+            plugin_version = "1.0.1",
+            app_version = "1.5.0-beta.14"
         )
 

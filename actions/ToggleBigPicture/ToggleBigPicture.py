@@ -59,7 +59,7 @@ class ToggleBigPicture(ActionBase):
             if settings.get("start_in_bp", True):
                 self.steam_library.open_big_picture()
             else:
-                _run_fire(['steam'])
+                _run_fire(self.steam_library.steam_command())
             GLib.timeout_add(3000, self._delayed_update)
         elif self.steam_library.is_big_picture_active():
             # Currently in Big Picture → switch to normal desktop mode

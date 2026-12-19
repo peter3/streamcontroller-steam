@@ -4,11 +4,22 @@ Utilities for detecting and managing installed Steam games
 import multiprocessing
 import os
 import re
+import shutil
 import subprocess
+import threading
+import time
 import urllib.request
 import tempfile
 from pathlib import Path
 from typing import List, Dict, Optional
+
+# Steam Flatpak
+FLATPAK_STEAM_ID = "com.valvesoftware.Steam"
+FLATPAK_STEAM_DIR = Path.home() / ".var" / "app" / FLATPAK_STEAM_ID
+FLATPAK_STEAM_PATH = FLATPAK_STEAM_DIR / ".local" / "share" / "Steam"
+
+ICON_DOWNLOAD_TIMEOUT = 5
+STATE_CACHE_TTL = 1.0
 
 
 def _is_in_flatpak() -> bool:
@@ -66,10 +77,44 @@ class SteamLibrary:
     """Manages Steam game detection and library reading"""
 
     def __init__(self):
-        self.steam_path = self._find_steam_path()
+        self.steam_path = None
         self.library_folders = []
+        self.refresh()
+
+        self._state_cache = {}
+        self._state_locks = {
+            "running": threading.Lock(),
+            "big_picture": threading.Lock(),
+        }
+
+    def refresh(self) -> None:
+        """Re-resolves the Steam path and library folders."""
+        if not self.steam_path:
+            self.steam_path = self._find_steam_path()
         if self.steam_path:
             self.library_folders = self._find_library_folders()
+
+    def _cached_check(self, key: str, check) -> bool:
+        cached = self._state_cache.get(key)
+        now = time.monotonic()
+        if cached and now - cached[0] < STATE_CACHE_TTL:
+            return cached[1]
+
+        lock = self._state_locks[key]
+        if not lock.acquire(blocking=False):
+            return cached[1] if cached else False
+        try:
+            value = check()
+            self._state_cache[key] = (time.monotonic(), value)
+            return value
+        finally:
+            lock.release()
+
+    def steam_command(self) -> list:
+        """start Steam"""
+        if self.steam_path and self.steam_path.is_relative_to(FLATPAK_STEAM_DIR):
+            return ["flatpak", "run", FLATPAK_STEAM_ID]
+        return ["steam"]
 
     def _find_steam_path(self) -> Optional[Path]:
         """Finds the Steam installation path"""
@@ -78,6 +123,7 @@ class SteamLibrary:
             Path.home() / ".local" / "share" / "Steam",
             Path("/usr/share/steam"),
             Path("/usr/local/share/steam"),
+            FLATPAK_STEAM_PATH,
         ]
 
         for path in possible_paths:
@@ -137,6 +183,9 @@ class SteamLibrary:
         """Gets a list of all installed games"""
         games_dict = {}
 
+        # Pick up libraries that were not available when the plugin loaded
+        self.refresh()
+
         system_app_ids = {
             '228980', '1070560', '1391110', '1628350',
             '2805730', '1493710', '1887720', '2348590', '2180100',
@@ -173,14 +222,19 @@ class SteamLibrary:
 
         return games
 
-    def get_game_icon_path(self, app_id: str) -> Optional[Path]:
-        """Gets the path to a game icon from Steam cache or downloads it"""
+    def get_game_icon_path(self, app_id: str, download: bool = True) -> Optional[Path]:
+        """Gets the path to a game icon from Steam cache or downloads it.
+
+        With download=True this may block on the network (bounded by
+        ICON_DOWNLOAD_TIMEOUT per URL), so call it from a background thread.
+        With download=False only local files are checked.
+        """
         if not self.steam_path:
-            return None
+            self.refresh()
 
-        icon_cache = self.steam_path / "appcache" / "librarycache"
+        icon_cache = self.steam_path / "appcache" / "librarycache" if self.steam_path else None
 
-        if icon_cache.exists():
+        if icon_cache and icon_cache.exists():
             icon_formats = [
                 f"{app_id}_library_600x900.jpg",
                 f"{app_id}_icon.jpg",
@@ -194,17 +248,55 @@ class SteamLibrary:
                 if icon_path.exists():
                     return icon_path
 
+            # search more folder
+            found = self._find_icon_in_app_folder(icon_cache / str(app_id))
+            if found:
+                return found
+
+        if not download:
+            # check the download cache
+            cached = Path(tempfile.gettempdir()) / "streamcontroller_steam_cache" / f"{app_id}_icon.jpg"
+            if cached.exists() and cached.stat().st_size > 1000:
+                return cached
+            return None
+
         return self._download_game_icon(app_id)
+
+    @staticmethod
+    def _find_icon_in_app_folder(app_folder: Path) -> Optional[Path]:
+        """Finds the best image in a per-game librarycache folder (searched recursively)."""
+        if not app_folder.is_dir():
+            return None
+
+        preferred = ["library_600x900.jpg", "header.jpg", "library_hero.jpg"]
+        try:
+            for name in preferred:
+                for match in sorted(app_folder.rglob(name)):
+                    if match.is_file() and match.stat().st_size > 0:
+                        return match
+
+            for match in sorted(app_folder.glob("*.jpg")):
+                if match.is_file() and match.stat().st_size > 0:
+                    return match
+
+            for pattern in ("logo.png", "logo_*.png", "library_*.jpg", "library_*.png"):
+                for match in sorted(app_folder.rglob(pattern)):
+                    if match.is_file() and match.stat().st_size > 0:
+                        return match
+        except OSError as e:
+            print(f"Error searching icons in {app_folder}: {e}")
+
+        return None
 
     def _download_game_icon(self, app_id: str) -> Optional[Path]:
         """Downloads a game icon from Steam CDN"""
         try:
             cache_dir = Path(tempfile.gettempdir()) / "streamcontroller_steam_cache"
-            cache_dir.mkdir(exist_ok=True)
+            cache_dir.mkdir(parents=True, exist_ok=True)
 
             icon_path = cache_dir / f"{app_id}_icon.jpg"
 
-            if icon_path.exists():
+            if icon_path.exists() and icon_path.stat().st_size > 1000:
                 return icon_path
 
             cdn_urls = [
@@ -213,17 +305,21 @@ class SteamLibrary:
                 f"https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/capsule_184x69.jpg",
             ]
 
+            # download to temp file
+            tmp_path = cache_dir / f"{app_id}_icon.{os.getpid()}.{threading.get_ident()}.part"
             for url in cdn_urls:
                 try:
-                    urllib.request.urlretrieve(url, icon_path)
+                    with urllib.request.urlopen(url, timeout=ICON_DOWNLOAD_TIMEOUT) as response, \
+                            open(tmp_path, "wb") as out:
+                        shutil.copyfileobj(response, out)
 
-                    if icon_path.exists() and icon_path.stat().st_size > 1000:
+                    if tmp_path.stat().st_size > 1000:
+                        os.replace(tmp_path, icon_path)
                         return icon_path
                 except Exception:
                     continue
-
-            if icon_path.exists():
-                icon_path.unlink()
+                finally:
+                    tmp_path.unlink(missing_ok=True)
 
         except Exception as e:
             print(f"Error downloading icon for app {app_id}: {e}")
@@ -234,23 +330,30 @@ class SteamLibrary:
         """Launches a Steam game"""
         try:
             if big_picture:
-                _run_fire(["steam","-bigpicture", f"steam://rungameid/{app_id}"])
+                _run_fire(self.steam_command() + ["-bigpicture", f"steam://rungameid/{app_id}"])
             else:
-                _run_fire(["steam", f"steam://rungameid/{app_id}"])
+                _run_fire(self.steam_command() + [f"steam://rungameid/{app_id}"])
             return True
         except Exception as e:
             print(f"Error launching game {app_id}: {e}")
             return False
 
     def is_steam_running(self) -> bool:
-        """Checks if Steam is running"""
+        """Checks if Steam is running (result reused for STATE_CACHE_TTL)"""
+        return self._cached_check("running", self._check_steam_running)
+
+    def _check_steam_running(self) -> bool:
         try:
-            return _run_check(['pgrep', '-x', 'steam']).returncode == 0
+            return _run_check(['pgrep', '-x', 'steam'], timeout=2).returncode == 0
         except Exception:
             return False
 
     def is_big_picture_active(self) -> bool:
-        """Checks if Big Picture mode is currently active."""
+        """Checks if Big Picture mode is currently active (result reused for STATE_CACHE_TTL)."""
+        return self._cached_check("big_picture", self._check_big_picture_active)
+
+    def _check_big_picture_active(self) -> bool:
+        """Runs the actual Big Picture detection."""
 
         # Method 1: registry.vdf
         try:
@@ -310,7 +413,7 @@ class SteamLibrary:
     def close_steam(self) -> bool:
         """Closes Steam completely"""
         try:
-            _run_fire(['steam', '-shutdown'])
+            _run_fire(self.steam_command() + ['-shutdown'])
             return True
         except Exception as e:
             print(f"Error closing Steam: {e}")

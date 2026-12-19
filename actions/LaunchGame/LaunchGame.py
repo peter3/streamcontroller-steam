@@ -4,6 +4,8 @@ from src.backend.PageManagement.Page import Page
 from src.backend.PluginManager.PluginBase import PluginBase
 
 import os
+import threading
+import time
 
 import gi
 gi.require_version("Gtk", "4.0")
@@ -13,24 +15,40 @@ from gi.repository import Gtk, Adw
 from ...steam_utils import get_steam_library
 
 
+# retry finding when not found (interval/attempts)
+ICON_RETRY_SECONDS = 30
+ICON_MAX_ATTEMPTS = 10
+
+
 class LaunchGame(ActionBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.steam_library = get_steam_library()
+        self._icon_loaded = False
+        self._icon_fetching = False
+        self._icon_attempts = 0
+        self._last_icon_attempt = 0.0
 
     def on_ready(self) -> None:
         """Called when the action is ready"""
         settings = self.get_settings()
         app_id = settings.get("app_id", "")
 
+        self._icon_loaded = False
+        self._icon_attempts = 0
+        self._last_icon_attempt = 0.0
+
         if app_id:
-            icon_path = self.steam_library.get_game_icon_path(app_id)
+            # local lookup: never wait for the network
+            icon_path = self.steam_library.get_game_icon_path(app_id, download=False)
 
             if icon_path and icon_path.exists():
                 self.set_media(media_path=str(icon_path), size=1.0)
+                self._icon_loaded = True
             else:
                 default_icon = os.path.join(self.plugin_base.PATH, "assets", "steam.png")
                 self.set_media(media_path=default_icon, size=0.75)
+                self._start_icon_fetch(app_id)
 
             game_name = settings.get("game_name", "")
             if game_name:
@@ -43,6 +61,46 @@ class LaunchGame(ActionBase):
             default_icon = os.path.join(self.plugin_base.PATH, "assets", "steam.png")
             self.set_media(media_path=default_icon, size=0.75)
             self.set_bottom_label("No Game", font_size=12)
+
+    def _start_icon_fetch(self, app_id: str) -> None:
+        """Looks up / downloads the icon in a background thread."""
+        if self._icon_fetching:
+            return
+        self._icon_fetching = True
+        self._icon_attempts += 1
+        self._last_icon_attempt = time.monotonic()
+        threading.Thread(
+            target=self._fetch_icon, args=(app_id,), name="steam-icon-fetch", daemon=True
+        ).start()
+
+    def _fetch_icon(self, app_id: str) -> None:
+        try:
+            icon_path = self.steam_library.get_game_icon_path(app_id)
+            # ignore the result if the user picked another game in the meantime
+            if (
+                icon_path
+                and icon_path.exists()
+                and self.get_settings().get("app_id", "") == app_id
+            ):
+                self.set_media(media_path=str(icon_path), size=1.0)
+                self._icon_loaded = True
+        except Exception as e:
+            print(f"[LaunchGame] Error loading icon for {app_id}: {e}")
+        finally:
+            self._icon_fetching = False
+
+    def on_tick(self) -> None:
+        """Called every second: retry the icon if it is still missing"""
+        if self._icon_loaded or self._icon_fetching:
+            return
+        if self._icon_attempts >= ICON_MAX_ATTEMPTS:
+            return
+        if time.monotonic() - self._last_icon_attempt < ICON_RETRY_SECONDS:
+            return
+
+        app_id = self.get_settings().get("app_id", "")
+        if app_id:
+            self._start_icon_fetch(app_id)
 
     def on_key_down(self) -> None:
         """Called when the key is pressed"""
