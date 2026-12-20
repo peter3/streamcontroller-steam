@@ -16,7 +16,7 @@ class SteamPlugin(PluginBase):
         self.launch_game_holder = ActionHolder(
             plugin_base = self,
             action_base = LaunchGame,
-            action_id = "steam::LaunchGame",
+            action_id = "miguelangellv_steam::LaunchGame",
             action_name = "Launch Steam Game",
         )
         self.add_action_holder(self.launch_game_holder)
@@ -24,7 +24,7 @@ class SteamPlugin(PluginBase):
         self.toggle_bp_holder = ActionHolder(
             plugin_base = self,
             action_base = ToggleBigPicture,
-            action_id = "steam::ToggleBigPicture",
+            action_id = "miguelangellv_steam::ToggleBigPicture",
             action_name = "Toggle Big Picture",
         )
         self.add_action_holder(self.toggle_bp_holder)
@@ -32,7 +32,7 @@ class SteamPlugin(PluginBase):
         self.close_steam_holder = ActionHolder(
             plugin_base = self,
             action_base = CloseSteam,
-            action_id = "steam::CloseSteam",
+            action_id = "miguelangellv_steam::CloseSteam",
             action_name = "Close Steam",
         )
         self.add_action_holder(self.close_steam_holder)
@@ -40,7 +40,7 @@ class SteamPlugin(PluginBase):
         self.change_status_holder = ActionHolder(
             plugin_base = self,
             action_base = ChangeStatus,
-            action_id = "steam::ChangeStatus",
+            action_id = "miguelangellv_steam::ChangeStatus",
             action_name = "Change Steam Status",
         )
         self.add_action_holder(self.change_status_holder)
@@ -48,7 +48,7 @@ class SteamPlugin(PluginBase):
         self.open_page_holder = ActionHolder(
             plugin_base = self,
             action_base = OpenSteamPage,
-            action_id = "steam::OpenSteamPage",
+            action_id = "miguelangellv_steam::OpenSteamPage",
             action_name = "Open Steam Page",
         )
         self.add_action_holder(self.open_page_holder)
@@ -56,7 +56,7 @@ class SteamPlugin(PluginBase):
         self.take_screenshot_holder = ActionHolder(
             plugin_base = self,
             action_base = TakeScreenshot,
-            action_id = "steam::TakeScreenshot",
+            action_id = "miguelangellv_steam::TakeScreenshot",
             action_name = "Take Steam Screenshot",
         )
         self.add_action_holder(self.take_screenshot_holder)
