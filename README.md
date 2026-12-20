@@ -4,6 +4,8 @@ Control Steam directly from your Stream Deck.
 
 Launch games, toggle Big Picture mode, change your online status, open Steam pages, take screenshots, and more — all with customizable buttons.
 
+This is a fork of [miguelangellv/streamcontroller-steam:main](https://github.com/miguelangellv/streamcontroller-steam)
+
 ---
 
 ## Actions

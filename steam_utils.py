@@ -1,7 +1,7 @@
 """
 Utilities for detecting and managing installed Steam games
 """
-import multiprocessing
+import json
 import os
 import re
 import shutil
@@ -20,6 +20,7 @@ FLATPAK_STEAM_PATH = FLATPAK_STEAM_DIR / ".local" / "share" / "Steam"
 
 ICON_DOWNLOAD_TIMEOUT = 5
 STATE_CACHE_TTL = 1.0
+ICON_CACHE_TTL = 7 * 24 * 60 * 60  # re-download cached icons after 7 days
 
 
 def _is_in_flatpak() -> bool:
@@ -43,18 +44,17 @@ def _build_cmd(args: list) -> list:
 def _run_fire(args: list) -> None:
     """Launch a command detached (fire-and-forget), Flatpak-aware."""
     cmd = _build_cmd(args)
-    p = multiprocessing.Process(
-        target=subprocess.Popen,
-        args=[cmd],
-        kwargs={
-            "start_new_session": True,
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "cwd": os.path.expanduser("~"),
-        }
-    )
-    p.start()
+    try:
+        subprocess.Popen(
+            cmd,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=os.path.expanduser("~"),
+        )
+    except Exception as e:
+        print(f"Error launching command {cmd}: {e}")
 
 
 def _run_check(args: list, timeout: int = 5) -> subprocess.CompletedProcess:
@@ -94,16 +94,22 @@ class SteamLibrary:
         if self.steam_path:
             self.library_folders = self._find_library_folders()
 
-    def _cached_check(self, key: str, check) -> bool:
+    def _cached_check(self, key: str, check, default=False, ttl: float = STATE_CACHE_TTL):
         cached = self._state_cache.get(key)
         now = time.monotonic()
-        if cached and now - cached[0] < STATE_CACHE_TTL:
+        if cached and now - cached[0] < ttl:
             return cached[1]
 
         lock = self._state_locks[key]
-        if not lock.acquire(blocking=False):
-            return cached[1] if cached else False
+        # Wait for a concurrent check instead of returning a potentially
+        # wrong default; individual checks are bounded by their own timeouts.
+        if not lock.acquire(timeout=3):
+            return cached[1] if cached else default
         try:
+            # Another thread may have populated the cache while we waited.
+            cached = self._state_cache.get(key)
+            if cached and time.monotonic() - cached[0] < ttl:
+                return cached[1]
             value = check()
             self._state_cache[key] = (time.monotonic(), value)
             return value
@@ -111,7 +117,10 @@ class SteamLibrary:
             lock.release()
 
     def steam_command(self) -> list:
-        """start Steam"""
+        """Command to start Steam (Flatpak-aware)."""
+        if not self.steam_path:
+            # Steam may have been installed after the plugin loaded.
+            self.refresh()
         if self.steam_path and self.steam_path.is_relative_to(FLATPAK_STEAM_DIR):
             return ["flatpak", "run", FLATPAK_STEAM_ID]
         return ["steam"]
@@ -256,7 +265,7 @@ class SteamLibrary:
         if not download:
             # check the download cache
             cached = Path(tempfile.gettempdir()) / "streamcontroller_steam_cache" / f"{app_id}_icon.jpg"
-            if cached.exists() and cached.stat().st_size > 1000:
+            if self._is_fresh_icon(cached):
                 return cached
             return None
 
@@ -288,6 +297,15 @@ class SteamLibrary:
 
         return None
 
+    @staticmethod
+    def _is_fresh_icon(path: Path) -> bool:
+        """True if the cached icon exists, is non-trivial, and is not stale."""
+        try:
+            stat = path.stat()
+            return stat.st_size > 1000 and time.time() - stat.st_mtime < ICON_CACHE_TTL
+        except OSError:
+            return False
+
     def _download_game_icon(self, app_id: str) -> Optional[Path]:
         """Downloads a game icon from Steam CDN"""
         try:
@@ -296,7 +314,7 @@ class SteamLibrary:
 
             icon_path = cache_dir / f"{app_id}_icon.jpg"
 
-            if icon_path.exists() and icon_path.stat().st_size > 1000:
+            if self._is_fresh_icon(icon_path):
                 return icon_path
 
             cdn_urls = [
@@ -376,7 +394,7 @@ class SteamLibrary:
             result = _run_check(['wmctrl', '-l'], timeout=2)
             if result.returncode == 0:
                 return 'big picture' in result.stdout.lower()
-        except (FileNotFoundError, Exception):
+        except Exception:
             pass
 
         # Method 3: xdotool
@@ -387,7 +405,7 @@ class SteamLibrary:
             )
             if result.returncode == 0:
                 return 'big picture' in result.stdout.lower()
-        except (FileNotFoundError, Exception):
+        except Exception:
             pass
 
         return False
@@ -454,7 +472,6 @@ class SteamLibrary:
             if not user_dirs:
                 return None
 
-            import json
             for user_dir in user_dirs:
                 localconfig = user_dir / "config" / "localconfig.vdf"
                 if not localconfig.exists():

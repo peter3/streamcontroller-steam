@@ -10,7 +10,7 @@ import time
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gtk, Adw
+from gi.repository import Gtk, Adw, GLib
 
 from ...steam_utils import get_steam_library
 
@@ -82,12 +82,18 @@ class LaunchGame(ActionBase):
                 and icon_path.exists()
                 and self.get_settings().get("app_id", "") == app_id
             ):
-                self.set_media(media_path=str(icon_path), size=1.0)
-                self._icon_loaded = True
+                # GTK must be updated from the main thread only
+                GLib.idle_add(self._apply_icon, str(icon_path))
         except Exception as e:
             print(f"[LaunchGame] Error loading icon for {app_id}: {e}")
         finally:
             self._icon_fetching = False
+
+    def _apply_icon(self, icon_path: str) -> bool:
+        """Apply icon on the GTK main thread (called via GLib.idle_add)."""
+        self.set_media(media_path=icon_path, size=1.0)
+        self._icon_loaded = True
+        return False  # run only once
 
     def on_tick(self) -> None:
         """Called every second: retry the icon if it is still missing"""
